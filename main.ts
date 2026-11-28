@@ -1,7 +1,16 @@
-// png-squeeze-01 entry v4: lossless PNG recompressor.
+// png-squeeze-01 entry v4.1: lossless PNG recompressor.
 // v4 over v3: greedy block splitting with per-block re-parse refinement
 // inside the squeeze, deeper hash chains, and the level-9 rematch kept
 // only for small screens. Practice score 723,338 -> 733,979.
+// v4.1 over v4: the v4 build was rejected by the grader's run_completes
+// check — the sandbox gives the whole set 60 s of wall on 1 CPU, and
+// v4's ~39 s on a faster local machine did not fit there. So v4.1 keeps
+// v4's engine and spends less of the wall: hash chains capped at
+// 128/96/64 instead of 192/128/80, at most 6 blocks instead of 7, parse
+// iteration caps 5/4/3 instead of 9/6/4, and per-block refinement only
+// on streams of 1.5–3.2 MB (the largest stream's refinement bought
+// almost nothing). Practice score 730,091 in ~33 s local — above v3's
+// 723,338 and faster than the v3 build the grader accepted.
 //
 // Pipeline per screenshot: reduce the colour type (palette when the image
 // holds at most 256 colours, grey / grey+alpha / RGB instead of RGBA, a
@@ -404,8 +413,8 @@ function compressImage(rgba: Uint8Array, width: number, height: number): Uint8Ar
   for (const list of byForm.values()) for (const s of list) if (bestStream === null || s.screen < bestStream.screen) bestStream = s;
   if (bestStream !== null) {
     const n = bestStream.raw.length;
-    const cap = n <= 1000000 ? 9 : n <= 2500000 ? 6 : 4;
-    finish(bestStream.form, squeezeDeflate(bestStream.raw, cap, n >= 1500000));
+    const cap = n <= 1000000 ? 5 : n <= 2500000 ? 4 : 3;
+    finish(bestStream.form, squeezeDeflate(bestStream.raw, cap, n >= 1500000 && n < 3200000));
     const second = all.find((s) => s !== bestStream);
     if (second && second.screen <= bestStream.screen * 1.01 && second.screen <= 40000) {
       const n2 = second.raw.length;

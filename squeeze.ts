@@ -89,7 +89,7 @@ function findMatches(data: Uint8Array): Matches {
   const HASH_SIZE = 32768;
   const head = new Int32Array(HASH_SIZE).fill(-1);
   const prev = new Int32Array(n).fill(-1);
-  const chainCap = n <= 262144 ? 192 : n <= 1048576 ? 128 : 80;
+  const chainCap = n <= 262144 ? 128 : n <= 1048576 ? 96 : 64;
   const hashAt = (i: number) =>
     (((data[i] << 16) ^ (data[i + 1] << 8) ^ data[i + 2]) * 0x9e3779b1 >>> 17) & (HASH_SIZE - 1);
   for (let i = 0; i < n; i++) {
@@ -506,7 +506,7 @@ function chooseBounds(seq: LzSeq): number[] {
     if (p === undefined) { p = planBlock(seq, from, to); planCache.set(key, p); }
     return p;
   };
-  const maxBlocks = 7;
+  const maxBlocks = 6;
   while (bounds.length - 1 < maxBlocks) {
     let bestGain = 0, bestAt = -1, bestBlock = -1;
     for (let b = 0; b + 1 < bounds.length; b++) {
