@@ -37,8 +37,8 @@ transparent pixels, decodes exactly:
 All choices are deterministic functions of the input bytes (sizes, counts,
 fixed iteration schedules by stream length) — no clock, no network, no
 files outside the repository — so two runs produce byte-for-byte identical
-outputs. Local practice-set result: score 719,546 (v1 scored 700,046; house
-baseline fixed-paeth: 420,399), all 8 instances exact, about 35 s for the
-set on this machine.
+outputs. Local practice-set result: score 723,338 (v2 scored 719,546; v1
+scored 700,046; house baseline fixed-paeth: 420,399), all 8 instances
+exact, about 35 s for the set on this machine.
 
 SPDX-License-Identifier: MIT
