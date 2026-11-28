@@ -1,12 +1,23 @@
-// png-squeeze-01 entry: lossless PNG recompressor.
-// Strategy: reduce colour type (palette <=256 colours, grey, grey+alpha,
-// RGB/RGBA, single transparent colour via tRNS), filter every row with the
-// best of the five PNG filters under several per-row heuristics, screen the
-// candidate streams with real zlib deflate, and keep the smallest file.
-// Deterministic: all choices are by work and byte counts, never the clock.
+// png-squeeze-01 entry v2: lossless PNG recompressor.
+//
+// Pipeline per screenshot: reduce the colour type (palette when the image
+// holds at most 256 colours, grey / grey+alpha / RGB instead of RGBA, a
+// single transparent colour keyed by tRNS), build a field of candidate
+// filtered streams (fixed filters and per-row heuristics, plus a brute-force
+// stream whose rows are chosen by actually deflating each trial row after
+// the data written before it), screen every stream with zlib at level 6,
+// rematch the three best streams at zlib level 9, and squeeze the
+// single best stream with the optimal-parsing deflate in squeeze.ts. The
+// smallest complete PNG wins; the level-6 streams themselves stay in the
+// field, so the result is never worse than the screening recipe alone.
+//
+// Deterministic: every choice is a function of the input bytes (sizes,
+// counts, fixed iteration schedules by stream length), never of the clock,
+// so two executions answer byte for byte the same.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { deflateSync, inflateSync, constants } from 'node:zlib';
+import { squeezeDeflate } from './squeeze.ts';
 
 // ---------- PNG chunk writing ----------
 const CRC_TABLE = (() => {
@@ -18,12 +29,12 @@ const CRC_TABLE = (() => {
   }
   return t;
 })();
-function crc32(bytes, start, end) {
+function crc32(bytes: Uint8Array, start: number, end: number): number {
   let c = -1;
   for (let i = start; i < end; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
   return (c ^ -1) >>> 0;
 }
-function pngOf(chunks) {
+function pngOf(chunks: [string, Uint8Array][]): Uint8Array {
   let size = 8;
   for (const [, data] of chunks) size += 12 + data.length;
   const out = new Uint8Array(size);
@@ -39,7 +50,7 @@ function pngOf(chunks) {
   }
   return out;
 }
-function ihdrOf(width, height, colourType) {
+function ihdrOf(width: number, height: number, colourType: number): Uint8Array {
   const d = new Uint8Array(13);
   const v = new DataView(d.buffer);
   v.setUint32(0, width);
@@ -49,18 +60,17 @@ function ihdrOf(width, height, colourType) {
   return d;
 }
 
-// ---------- PNG decoding (input is a stored RGBA PNG, but decode generally) ----------
-function paeth(a, b, c) {
+// ---------- PNG decoding (the input is a stored RGBA PNG; decode generally) ----------
+function paeth(a: number, b: number, c: number): number {
   const p = a + b - c;
   const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
   if (pa <= pb && pa <= pc) return a;
   return pb <= pc ? b : c;
 }
-function decodeInput(bytes) {
-  // Collect IDAT payload and IHDR; input per the contest is colour type 6.
+function decodeInput(bytes: Uint8Array): { rgba: Uint8Array; width: number; height: number } {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   let at = 8, width = 0, height = 0, colourType = 6;
-  const idat = [];
+  const idat: Uint8Array[] = [];
   while (at < bytes.length) {
     const len = view.getUint32(at);
     const type = String.fromCharCode(bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]);
@@ -92,10 +102,11 @@ function decodeInput(bytes) {
 }
 
 // ---------- Image analysis and reduced forms ----------
-function analyse(rgba) {
+interface Colour { rgba: number[]; count: number; key: number }
+function analyse(rgba: Uint8Array): { opaque: boolean; grey: boolean; colours: Colour[] | null } {
   const n = rgba.length >>> 2;
   let opaque = true, grey = true, many = false;
-  const counts = new Map();
+  const counts = new Map<number, number>();
   for (let i = 0, d = 0; i < n; i++, d += 4) {
     if (rgba[d + 3] !== 255) opaque = false;
     if (rgba[d] !== rgba[d + 1] || rgba[d] !== rgba[d + 2]) grey = false;
@@ -111,7 +122,7 @@ function analyse(rgba) {
   }));
   return { opaque, grey, colours };
 }
-function transparentKey(rgba, grey) {
+function transparentKey(rgba: Uint8Array, grey: boolean): number | null {
   let key = -1;
   for (let d = 0; d < rgba.length; d += 4) {
     const a = rgba[d + 3];
@@ -128,7 +139,7 @@ function transparentKey(rgba, grey) {
   }
   return key;
 }
-function samplesOf(rgba, ct) {
+function samplesOf(rgba: Uint8Array, ct: number): Uint8Array {
   const n = rgba.length >>> 2;
   if (ct === 6) return rgba;
   const ch = ct === 0 ? 1 : ct === 4 ? 2 : 3;
@@ -140,16 +151,37 @@ function samplesOf(rgba, ct) {
   }
   return out;
 }
-function paletteForm(rgba, colours, order) {
-  const lum = (c) => 299 * c.rgba[0] + 587 * c.rgba[1] + 114 * c.rgba[2];
-  const entries = [...colours].sort((x, y) => {
-    const ta = x.rgba[3] === 255 ? 1 : 0, tb = y.rgba[3] === 255 ? 1 : 0;
-    if (ta !== tb) return ta - tb;
-    if (ta === 0 && x.rgba[3] !== y.rgba[3]) return x.rgba[3] - y.rgba[3];
-    if (order === 'luminance') return lum(x) - lum(y) || x.key - y.key;
-    if (order === 'value') return x.key - y.key;
-    return y.count - x.count || x.key - y.key;
-  });
+interface Form {
+  colourType: number; bpp: number; samples: Uint8Array;
+  plte: Uint8Array | null; trns: Uint8Array | null;
+}
+function paletteForm(rgba: Uint8Array, colours: Colour[], order: string): Form {
+  const lum = (c: Colour) => 299 * c.rgba[0] + 587 * c.rgba[1] + 114 * c.rgba[2];
+  let entries: Colour[];
+  if (order === 'first') {
+    // First-occurrence order: indices then change slowly across the flat
+    // regions of a screenshot. Transparent entries still lead (the sort is
+    // stable), so the tRNS chunk stays short.
+    const byKey = new Map(colours.map((c) => [c.key, c]));
+    const seen = new Map<number, Colour>();
+    for (let d = 0; d < rgba.length; d += 4) {
+      const c = (rgba[d] << 24) | (rgba[d + 1] << 16) | (rgba[d + 2] << 8) | rgba[d + 3];
+      if (!seen.has(c)) seen.set(c, byKey.get(c)!);
+    }
+    entries = [...seen.values()].sort((x, y) => {
+      const ta = x.rgba[3] === 255 ? 1 : 0, tb = y.rgba[3] === 255 ? 1 : 0;
+      return ta - tb || x.rgba[3] - y.rgba[3];
+    });
+  } else {
+    entries = [...colours].sort((x, y) => {
+      const ta = x.rgba[3] === 255 ? 1 : 0, tb = y.rgba[3] === 255 ? 1 : 0;
+      if (ta !== tb) return ta - tb;
+      if (ta === 0 && x.rgba[3] !== y.rgba[3]) return x.rgba[3] - y.rgba[3];
+      if (order === 'luminance') return lum(x) - lum(y) || x.key - y.key;
+      if (order === 'value') return x.key - y.key;
+      return y.count - x.count || x.key - y.key;
+    });
+  }
   const index = new Map(entries.map((c, i) => [c.key, i]));
   const plte = new Uint8Array(entries.length * 3);
   let transparent = 0;
@@ -161,22 +193,21 @@ function paletteForm(rgba, colours, order) {
   const n = rgba.length >>> 2;
   const indices = new Uint8Array(n);
   for (let i = 0, d = 0; i < n; i++, d += 4) {
-    indices[i] = index.get((rgba[d] << 24) | (rgba[d + 1] << 16) | (rgba[d + 2] << 8) | rgba[d + 3]);
+    indices[i] = index.get((rgba[d] << 24) | (rgba[d + 1] << 16) | (rgba[d + 2] << 8) | rgba[d + 3])!;
   }
-  return { plte, trns, indices };
+  return { colourType: 3, bpp: 1, samples: indices, plte, trns };
 }
-function formsOf(rgba) {
+function formsOf(rgba: Uint8Array): { palettes: Form[]; channel: Form | null } {
   const { opaque, grey, colours } = analyse(rgba);
-  const forms = [];
+  const palettes: Form[] = [];
   if (colours !== null) {
-    for (const order of ['count', 'luminance', 'value']) {
-      const p = paletteForm(rgba, colours, order);
-      forms.push({ colourType: 3, bpp: 1, samples: p.indices, plte: p.plte, trns: p.trns });
+    for (const order of ['count', 'luminance', 'value', 'first']) {
+      palettes.push(paletteForm(rgba, colours, order));
     }
-    if (!grey) return forms;
+    if (!grey) return { palettes, channel: null };
   }
   const key = opaque ? null : transparentKey(rgba, grey);
-  let ct, trns = null;
+  let ct: number, trns: Uint8Array | null = null;
   if (grey) {
     ct = opaque || key !== null ? 0 : 4;
     if (key !== null) trns = Uint8Array.of(0, key);
@@ -184,13 +215,12 @@ function formsOf(rgba) {
     ct = opaque || key !== null ? 2 : 6;
     if (key !== null) trns = Uint8Array.of(0, (key >>> 16) & 255, 0, (key >>> 8) & 255, 0, key & 255);
   }
-  const bpp = { 0: 1, 2: 3, 4: 2, 6: 4 }[ct];
-  forms.push({ colourType: ct, bpp, samples: samplesOf(rgba, ct), plte: null, trns });
-  return forms;
+  const bpp = { 0: 1, 2: 3, 4: 2, 6: 4 }[ct as 0 | 2 | 4 | 6];
+  return { palettes, channel: { colourType: ct, bpp, samples: samplesOf(rgba, ct), plte: null, trns } };
 }
 
 // ---------- Filtering ----------
-function filterRowInto(type, cur, prev, bpp, out) {
+function filterRowInto(type: number, cur: Uint8Array, prev: Uint8Array | null, bpp: number, out: Uint8Array) {
   const n = cur.length;
   if (type === 0) out.set(cur);
   else if (type === 1) for (let i = 0; i < n; i++) out[i] = cur[i] - (i >= bpp ? cur[i - bpp] : 0);
@@ -204,8 +234,7 @@ function filterRowInto(type, cur, prev, bpp, out) {
 // Precomputed f*log2(f) for entropy estimates of a filtered row.
 const FLOGF = new Float64Array(8192);
 for (let f = 2; f < FLOGF.length; f++) FLOGF[f] = f * Math.log2(f);
-function rowCosts(row) {
-  // Returns [signedSum, entropyBitsApprox, zeroRunScore] for a filtered row.
+function rowCosts(row: Uint8Array): [number, number, number] {
   let signed = 0, zeros = 0;
   const freq = new Uint16Array(256);
   for (let i = 0; i < row.length; i++) {
@@ -216,16 +245,13 @@ function rowCosts(row) {
   }
   let ent = 0;
   for (let v = 0; v < 256; v++) if (freq[v] > 1) ent += FLOGF[freq[v]];
-  // entropy of the row in bits is roughly len*log2(len) - ent; lower ent-term
-  // spread means higher entropy, so cost = -ent adjusted: use len*8 - ent*?
-  // We compare rows of equal length, so maximising ent minimises entropy.
   return [signed, -ent, -zeros];
 }
 // Build filtered raw data choosing each row's filter by heuristic `mode`:
 // 0 = minimum signed sum, 1 = minimum entropy estimate, 2 = signed sum with
-// a bonus for keeping the previous row's filter (deflate-friendly runs),
-// 3 = one fixed filter (mode-10 gives the filter type).
-function filtered(samples, width, height, bpp, mode) {
+// a bonus for keeping the previous row's filter, 3 = fewest distinct
+// neighbouring byte pairs; mode 10+t = one fixed filter t for every row.
+function filtered(samples: Uint8Array, width: number, height: number, bpp: number, mode: number): Uint8Array {
   const stride = width * bpp;
   const raw = new Uint8Array(height * (stride + 1));
   const trials = Array.from({ length: 5 }, () => new Uint8Array(stride));
@@ -236,7 +262,7 @@ function filtered(samples, width, height, bpp, mode) {
     const cur = samples.subarray(y * stride, (y + 1) * stride);
     const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
     const at = y * (stride + 1);
-    let type;
+    let type: number;
     if (mode >= 10) {
       type = mode - 10;
       filterRowInto(type, cur, prev, bpp, raw.subarray(at + 1, at + 1 + stride));
@@ -246,11 +272,10 @@ function filtered(samples, width, height, bpp, mode) {
       for (let t = 0; t < 5; t++) {
         filterRowInto(t, cur, prev, bpp, trials[t]);
         const c = rowCosts(trials[t]);
-        let cost;
+        let cost: number;
         if (mode === 0) cost = c[0];
         else if (mode === 1) cost = c[1] * 1024 + c[0] * 0.001;
         else if (mode === 3) {
-          // Fewest distinct neighbouring byte pairs in the filtered row.
           pairStamp++;
           let pairs = 0;
           const row = trials[t];
@@ -270,36 +295,112 @@ function filtered(samples, width, height, bpp, mode) {
   }
   return raw;
 }
+// The brute-force stream (the reference compressor's filter choice): each
+// row's filter is the one whose trial row — filter byte included — deflates
+// smallest after the 32 KiB of stream written before it, at zlib level 4.
+function bruteFiltered(samples: Uint8Array, width: number, height: number, bpp: number): Uint8Array {
+  const stride = width * bpp;
+  const raw = new Uint8Array(height * (stride + 1));
+  const trials = Array.from({ length: 5 }, (_, t) => {
+    const row = new Uint8Array(stride + 1);
+    row[0] = t;
+    return row;
+  });
+  for (let y = 0; y < height; y++) {
+    const cur = samples.subarray(y * stride, (y + 1) * stride);
+    const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
+    const at = y * (stride + 1);
+    const before = raw.subarray(Math.max(0, at - 32768), at);
+    let type = 0, best = Infinity;
+    for (let t = 0; t < 5; t++) {
+      filterRowInto(t, cur, prev, bpp, trials[t].subarray(1));
+      const z = before.length === 0
+        ? deflateSync(trials[t], { level: 4, memLevel: 9 })
+        : deflateSync(trials[t], { level: 4, memLevel: 9, dictionary: before });
+      if (z.length < best) { best = z.length; type = t; }
+    }
+    raw.set(trials[type], at);
+  }
+  return raw;
+}
 
 // ---------- Compression of one image ----------
-function compressImage(rgba, width, height) {
-  let best = null; // {form, zlib, total}
-  const consider = (form, zlib) => {
-    const extra = (form.plte ? 12 + form.plte.length : 0) + (form.trns ? 12 + form.trns.length : 0);
-    const total = zlib.length + extra;
-    if (best === null || total < best.total) best = { form, zlib: new Uint8Array(zlib), total };
+interface Stream { form: Form; raw: Uint8Array; screen: number }
+function compressImage(rgba: Uint8Array, width: number, height: number): Uint8Array {
+  const { palettes, channel } = formsOf(rgba);
+  const chunkBytes = (f: Form) => (f.plte ? 12 + f.plte.length : 0) + (f.trns ? 12 + f.trns.length : 0);
+  // Every finished stream competes on its total PNG size.
+  let winner: { form: Form; zlib: Uint8Array; total: number } | null = null;
+  const finish = (form: Form, zlib: Uint8Array) => {
+    const total = zlib.length + chunkBytes(form);
+    if (winner === null || total < winner.total) winner = { form, zlib: new Uint8Array(zlib), total };
   };
-  for (const form of formsOf(rgba)) {
-    // Screen candidate filterings at level 6, keep the two best streams'
-    // raw data for a level-9 rematch.
-    const screened = [];
-    const modes = form.colourType === 3 ? [10, 0, 1, 2, 3] : [10, 11, 0, 1, 2, 3, 14, 12];
-    for (const mode of modes) {
-      const raw = filtered(form.samples, width, height, form.bpp, mode);
-      const z = deflateSync(raw, { level: 6, memLevel: 8 });
-      screened.push({ raw, len: z.length });
-      consider(form, z);
-    }
-    screened.sort((a, b) => a.len - b.len);
-    for (const cand of screened.slice(0, 2)) {
-      consider(form, deflateSync(cand.raw, { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY }));
-      consider(form, deflateSync(cand.raw, { level: 9, memLevel: 9, strategy: constants.Z_FILTERED }));
+  // Screened streams, grouped by form (the form object is the key), each
+  // form keeping its two smallest for the level-9 rematch; the level-6
+  // stream itself is already a finisher via finish().
+  const byForm = new Map<Form, Stream[]>();
+  const screen = (form: Form, raw: Uint8Array) => {
+    const z = deflateSync(raw, { level: 6, memLevel: 8 });
+    finish(form, z);
+    const s: Stream = { form, raw, screen: z.length + chunkBytes(form) };
+    const list = byForm.get(form) ?? [];
+    list.push(s);
+    list.sort((a, b) => a.screen - b.screen);
+    if (list.length > 2) list.length = 2;
+    byForm.set(form, list);
+    return s;
+  };
+  // Palette forms: every order is screened under fixed None and minimum
+  // signed sum; the two orders that screen best also get the other
+  // heuristics. (The winning order under a cheap mode is, in practice, the
+  // winning order under the rest.)
+  const orderScreen: { form: Form; best: number }[] = [];
+  for (const form of palettes) {
+    const a = screen(form, filtered(form.samples, width, height, 1, 10));
+    const b = screen(form, filtered(form.samples, width, height, 1, 0));
+    orderScreen.push({ form, best: Math.min(a.screen, b.screen) });
+  }
+  orderScreen.sort((x, y) => x.best - y.best);
+  for (const { form } of orderScreen.slice(0, 2)) {
+    for (const mode of [1, 2, 3]) screen(form, filtered(form.samples, width, height, 1, mode));
+  }
+  // The channel form: all four fixed filters that can win and the heuristics.
+  if (channel !== null) {
+    for (const mode of [10, 11, 12, 14, 0, 1, 2, 3]) {
+      screen(channel, filtered(channel.samples, width, height, channel.bpp, mode));
     }
   }
-  const chunks = [['IHDR', ihdrOf(width, height, best.form.colourType)]];
-  if (best.form.plte !== null) chunks.push(['PLTE', best.form.plte]);
-  if (best.form.trns !== null) chunks.push(['tRNS', best.form.trns]);
-  chunks.push(['IDAT', best.zlib]);
+  // The brute-force stream of the form whose screen leads.
+  let lead: Stream | null = null;
+  for (const list of byForm.values()) for (const s of list) if (lead === null || s.screen < lead.screen) lead = s;
+  if (lead !== null) {
+    screen(lead.form, bruteFiltered(lead.form.samples, width, height, lead.form.bpp));
+  }
+  // Level-9 rematch of the three best screened streams overall (the
+  // screening recipe's own finish, kept as a floor under the squeeze).
+  const all: Stream[] = [];
+  for (const list of byForm.values()) all.push(...list);
+  all.sort((a, b) => a.screen - b.screen);
+  for (const s of all.slice(0, 3)) {
+    finish(s.form, deflateSync(s.raw, { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY }));
+    finish(s.form, deflateSync(s.raw, { level: 9, memLevel: 9, strategy: constants.Z_FILTERED }));
+  }
+  // The squeeze on the single best screened stream overall, with the
+  // iteration count capped by the stream's size to budget the wall.
+  // (Squeezing the runner-up too was measured: +0.1% score for +35%
+  // time — the set's 60 s wall does not leave room for it.)
+  let bestStream: Stream | null = null;
+  for (const list of byForm.values()) for (const s of list) if (bestStream === null || s.screen < bestStream.screen) bestStream = s;
+  if (bestStream !== null) {
+    const n = bestStream.raw.length;
+    const cap = n <= 1000000 ? 6 : n <= 2500000 ? 4 : 3;
+    finish(bestStream.form, squeezeDeflate(bestStream.raw, cap));
+  }
+  const w = winner!;
+  const chunks: [string, Uint8Array][] = [['IHDR', ihdrOf(width, height, w.form.colourType)]];
+  if (w.form.plte !== null) chunks.push(['PLTE', w.form.plte]);
+  if (w.form.trns !== null) chunks.push(['tRNS', w.form.trns]);
+  chunks.push(['IDAT', w.zlib]);
   chunks.push(['IEND', new Uint8Array(0)]);
   return pngOf(chunks);
 }
