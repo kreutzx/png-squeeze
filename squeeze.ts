@@ -9,10 +9,13 @@
 //   2. A greedy parse seeds symbol statistics; a shortest-path parse over the
 //      data under the resulting Huffman cost model follows, and the two
 //      alternate: each parse's own frequencies price the next one.
-//   3. The final parse is encoded with length-limited Huffman codes
-//      (package-merge, at most 15 bits); splitting the symbol sequence into
-//      two or three blocks is tried at candidate points and kept when the
-//      exact encoded size — headers included — says it wins.
+//   3. Block boundaries are chosen greedily: the single split whose exact
+//      encoded cost — headers included — falls the most is applied again
+//      and again (up to seven blocks). Each block's data range is then
+//      re-parsed under that block's own symbol statistics, zopfli's
+//      squeeze refinement; a block keeps a re-parse only when its exact
+//      encoded size falls. The result is encoded with length-limited
+//      Huffman codes (package-merge, at most 15 bits).
 //
 // Everything is a deterministic function of the input bytes: iteration counts
 // and search caps derive from the input length alone, never from a clock.
@@ -86,7 +89,7 @@ function findMatches(data: Uint8Array): Matches {
   const HASH_SIZE = 32768;
   const head = new Int32Array(HASH_SIZE).fill(-1);
   const prev = new Int32Array(n).fill(-1);
-  const chainCap = n <= 262144 ? 96 : n <= 1048576 ? 64 : 40;
+  const chainCap = n <= 262144 ? 192 : n <= 1048576 ? 128 : 80;
   const hashAt = (i: number) =>
     (((data[i] << 16) ^ (data[i + 1] << 8) ^ data[i + 2]) * 0x9e3779b1 >>> 17) & (HASH_SIZE - 1);
   for (let i = 0; i < n; i++) {
@@ -105,6 +108,15 @@ function findMatches(data: Uint8Array): Matches {
         let l = 0;
         // Overlap is fine: the decoder rebuilds the same bytes, so the
         // comparison may run past i into the match's own territory.
+        // Four bytes at a time; the lowest differing byte of a word
+        // (little-endian assembly) ends the match.
+        while (l + 4 <= limit) {
+          const a = p + l, b = i + l;
+          const x = ((data[a] | (data[a + 1] << 8) | (data[a + 2] << 16) | (data[a + 3] << 24)) ^
+                     (data[b] | (data[b + 1] << 8) | (data[b + 2] << 16) | (data[b + 3] << 24))) >>> 0;
+          if (x !== 0) { l += (31 - Math.clz32(x & -x)) >> 3; break; }
+          l += 4;
+        }
         while (l < limit && data[p + l] === data[i + l]) l++;
         if (l >= 3) {
           if (l > bestLen || (l === bestLen && d < bestDist)) { bestLen = l; bestDist = d; }
@@ -153,11 +165,15 @@ function costsOf(freq: Float64Array, size: number, out: Float64Array) {
 }
 
 // ---------- The shortest-path parse ----------
+// Parses data[start..end) under the given cost model; matches may reach
+// back anywhere in the window before their position (a block boundary
+// does not reset the deflate window), but never past `end`.
 function optimalParse(
   data: Uint8Array, m: Matches,
   litCost: Float64Array, lenCost: Float64Array, distCost: Float64Array,
+  start = 0, end = data.length,
 ): LzSeq {
-  const n = data.length;
+  const n = end - start;
   const costs = new Float64Array(n + 1).fill(Infinity);
   // How each position was reached at its best price: the position before
   // it, the match length used (0 = a literal step) and the match distance.
@@ -165,16 +181,18 @@ function optimalParse(
   const prevLen = new Uint16Array(n + 1);
   const prevDist = new Uint16Array(n + 1);
   costs[0] = 0;
-  for (let i = 0; i < n; i++) {
-    const ci = costs[i];
+  for (let li = 0; li < n; li++) {
+    const i = start + li;
+    const ci = costs[li];
     if (ci === Infinity) continue;
     // Literal.
     const cl = ci + litCost[data[i]];
-    if (cl < costs[i + 1]) { costs[i + 1] = cl; prevPos[i + 1] = i; prevLen[i + 1] = 0; prevDist[i + 1] = 0; }
+    if (cl < costs[li + 1]) { costs[li + 1] = cl; prevPos[li + 1] = li; prevLen[li + 1] = 0; prevDist[li + 1] = 0; }
     // Matches: try both the longest and the cheap secondary.
     for (let which = 0; which < 2; which++) {
-      const ml = which === 0 ? m.len[i] : m.len2[i];
-      if (ml < 3) continue;
+      const ml0 = which === 0 ? m.len[i] : m.len2[i];
+      if (ml0 < 3) continue;
+      const ml = Math.min(ml0, n - li);
       const md = which === 0 ? m.dist[i] : m.dist2[i];
       const dc = distCost[md];
       // Candidate lengths: the code-boundary set up to ml, plus ml and ml-1.
@@ -182,16 +200,16 @@ function optimalParse(
         const l = LEN_CANDIDATES[k];
         if (l > ml) break;
         const c = ci + lenCost[l] + dc;
-        if (c < costs[i + l]) { costs[i + l] = c; prevPos[i + l] = i; prevLen[i + l] = l; prevDist[i + l] = md; }
+        if (c < costs[li + l]) { costs[li + l] = c; prevPos[li + l] = li; prevLen[li + l] = l; prevDist[li + l] = md; }
       }
       if (ml >= 3 && LEN_CANDIDATES[LEN_CANDIDATES.length - 1] !== ml) {
         const c = ci + lenCost[ml] + dc;
-        if (c < costs[i + ml]) { costs[i + ml] = c; prevPos[i + ml] = i; prevLen[i + ml] = ml; prevDist[i + ml] = md; }
+        if (c < costs[li + ml]) { costs[li + ml] = c; prevPos[li + ml] = li; prevLen[li + ml] = ml; prevDist[li + ml] = md; }
       }
       if (ml - 1 >= 3) {
         const l = ml - 1;
         const c = ci + lenCost[l] + dc;
-        if (c < costs[i + l]) { costs[i + l] = c; prevPos[i + l] = i; prevLen[i + l] = l; prevDist[i + l] = md; }
+        if (c < costs[li + l]) { costs[li + l] = c; prevPos[li + l] = li; prevLen[li + l] = l; prevDist[li + l] = md; }
       }
     }
   }
@@ -201,7 +219,7 @@ function optimalParse(
   let j = n;
   while (j > 0) {
     const l = prevLen[j];
-    if (l === 0) { revLen.push(0); revDist.push(data[j - 1]); j -= 1; }
+    if (l === 0) { revLen.push(0); revDist.push(data[start + j - 1]); j -= 1; }
     else { revLen.push(l); revDist.push(prevDist[j]); j = prevPos[j]; }
   }
   const count = revLen.length;
@@ -458,11 +476,61 @@ function writeBlock(w: BitWriter, seq: LzSeq, from: number, to: number, plan: Bl
   w.code(litCodes[256], plan.litLengths[256]);
 }
 
+// ---------- Sequence helpers and block-boundary choice ----------
+function subseq(seq: LzSeq, from: number, to: number): LzSeq {
+  return { count: to - from, len: seq.len.slice(from, to), dist: seq.dist.slice(from, to) };
+}
+function concatSeqs(parts: LzSeq[]): LzSeq {
+  let count = 0;
+  for (const p of parts) count += p.count;
+  const len = new Uint16Array(count);
+  const dist = new Uint16Array(count);
+  let at = 0;
+  for (const p of parts) { len.set(p.len, at); dist.set(p.dist, at); at += p.count; }
+  return { count, len, dist };
+}
+// Greedy block boundaries over a sequence: start from one block and
+// repeatedly apply the single split — over a coarse candidate scan of
+// every current block — whose exact encoded cost, headers included,
+// falls the most, until no split pays or the block budget is spent.
+// planBlock results are memoised per range: unchanged blocks recur
+// across rounds.
+function chooseBounds(seq: LzSeq): number[] {
+  const total = seq.count;
+  const bounds = [0, total];
+  if (total < 128) return bounds;
+  const planCache = new Map<string, BlockPlan>();
+  const plan = (from: number, to: number): BlockPlan => {
+    const key = from + ':' + to;
+    let p = planCache.get(key);
+    if (p === undefined) { p = planBlock(seq, from, to); planCache.set(key, p); }
+    return p;
+  };
+  const maxBlocks = 7;
+  while (bounds.length - 1 < maxBlocks) {
+    let bestGain = 0, bestAt = -1, bestBlock = -1;
+    for (let b = 0; b + 1 < bounds.length; b++) {
+      const from = bounds[b], to = bounds[b + 1];
+      const len = to - from;
+      if (len < 192) continue;
+      const base = plan(from, to).bits;
+      const step = Math.max(8, Math.floor(len / 14));
+      for (let c = from + 64; c <= to - 64; c += step) {
+        const gain = base - plan(from, c).bits - plan(c, to).bits;
+        if (gain > bestGain) { bestGain = gain; bestAt = c; bestBlock = b; }
+      }
+    }
+    if (bestAt < 0) break;
+    bounds.splice(bestBlock + 1, 0, bestAt);
+  }
+  return bounds;
+}
+
 // ---------- The squeeze itself ----------
 // iterationCap, when given, overrides the size-based iteration schedule —
 // callers budgeting one wall across several images use it to spend fewer
 // refinement rounds on later or larger streams.
-export function squeezeDeflate(data: Uint8Array, iterationCap?: number): Uint8Array {
+export function squeezeDeflate(data: Uint8Array, iterationCap?: number, refine = true): Uint8Array {
   const n = data.length;
   const matches = findMatches(data);
   const litFreq = new Float64Array(288);
@@ -482,42 +550,47 @@ export function squeezeDeflate(data: Uint8Array, iterationCap?: number): Uint8Ar
     for (let d = 1; d <= 32768; d++) distCost[d] = distSymCost[DIST_CODE[d]] + DIST_SYM_EXTRA[d];
     seq = optimalParse(data, matches, litCost, lenCost, distCost);
   }
-  // Choose block boundaries: one block, or a split at a candidate point
-  // (candidates every eighth of the sequence, then refined near the best).
-  const total = seq.count;
-  const planWhole = planBlock(seq, 0, total);
-  let bestBits = planWhole.bits;
-  let splits: number[] = [];
-  if (total >= 64) {
-    const candidates = new Set<number>();
-    for (let k = 1; k < 8; k++) candidates.add(Math.floor((total * k) / 8));
-    let bestSplit = -1;
-    for (const c of candidates) {
-      const bits = planBlock(seq, 0, c).bits + planBlock(seq, c, total).bits;
-      if (bits < bestBits) { bestBits = bits; bestSplit = c; }
-    }
-    if (bestSplit > 0) {
-      // Refine around the winner in symbol steps.
-      const step = Math.max(1, Math.floor(total / 64));
-      for (let c = bestSplit - 4 * step; c <= bestSplit + 4 * step; c += step) {
-        if (c <= 0 || c >= total || candidates.has(c)) continue;
-        candidates.add(c);
-        const bits = planBlock(seq, 0, c).bits + planBlock(seq, c, total).bits;
-        if (bits < bestBits) { bestBits = bits; bestSplit = c; }
+  // Per-block refinement in the manner of zopfli's squeeze iterations:
+  // split the sequence at the greedy boundaries, then re-parse each
+  // block's data range under that block's own symbol statistics; a block
+  // keeps a re-parse only when its exact encoded size falls.
+  let reusedBounds: number[] | null = null;
+  if (refine) {
+    const bounds0 = chooseBounds(seq);
+    if (bounds0.length > 2) {
+      const parts: LzSeq[] = [];
+      let dataAt = 0;
+      let changed = false;
+      for (let b = 0; b + 1 < bounds0.length; b++) {
+        let part = subseq(seq, bounds0[b], bounds0[b + 1]);
+        const before = part;
+        let dLen = 0;
+        for (let s = 0; s < part.count; s++) dLen += part.len[s] === 0 ? 1 : part.len[s];
+        if (part.count >= 256 && dLen >= 4096) {
+          let bestBits = planBlock(part, 0, part.count).bits;
+          const rounds = dLen < 1000000 ? 2 : 1;
+          for (let round = 0; round < rounds; round++) {
+            seqStats(part, litFreq, distFreq);
+            costsOf(litFreq, 288, litCost);
+            costsOf(distFreq, 32, distSymCost);
+            for (let l = 3; l <= 258; l++) lenCost[l] = litCost[257 + LEN_CODE[l]] + LEN_SYM_EXTRA[l];
+            for (let d = 1; d <= 32768; d++) distCost[d] = distSymCost[DIST_CODE[d]] + DIST_SYM_EXTRA[d];
+            const reparsed = optimalParse(data, matches, litCost, lenCost, distCost, dataAt, dataAt + dLen);
+            const bits = planBlock(reparsed, 0, reparsed.count).bits;
+            if (bits < bestBits) { bestBits = bits; part = reparsed; } else break;
+          }
+        }
+        parts.push(part);
+        if (part !== before && part.count >= 256 && dLen >= 4096) changed = true;
+        dataAt += dLen;
       }
-      splits = [bestSplit];
-      // A second split, inside whichever half is larger.
-      const [a0, a1] = bestSplit >= total / 2 ? [0, bestSplit] : [bestSplit, total];
-      if (a1 - a0 >= 128) {
-        const mid = Math.floor((a0 + a1) / 2);
-        const lo = splits[0];
-        const bits = lo === a0
-          ? planBlock(seq, 0, lo).bits + planBlock(seq, lo, mid).bits + planBlock(seq, mid, total).bits
-          : planBlock(seq, 0, mid).bits + planBlock(seq, mid, lo).bits + planBlock(seq, lo, total).bits;
-        if (bits < bestBits) { bestBits = bits; splits = lo === a0 ? [lo, mid] : [mid, lo]; }
-      }
+      seq = concatSeqs(parts);
+      if (!changed) reusedBounds = bounds0;
     }
   }
+  const total = seq.count;
+  const planWhole = planBlock(seq, 0, total);
+  const splits = (reusedBounds ?? chooseBounds(seq)).slice(1, -1);
   // Encode.
   const w = new BitWriter();
   const bounds = [0, ...splits, total];

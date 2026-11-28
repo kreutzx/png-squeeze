@@ -1,4 +1,7 @@
-// png-squeeze-01 entry v3: lossless PNG recompressor.
+// png-squeeze-01 entry v4: lossless PNG recompressor.
+// v4 over v3: greedy block splitting with per-block re-parse refinement
+// inside the squeeze, deeper hash chains, and the level-9 rematch kept
+// only for small screens. Practice score 723,338 -> 733,979.
 //
 // Pipeline per screenshot: reduce the colour type (palette when the image
 // holds at most 256 colours, grey / grey+alpha / RGB instead of RGBA, a
@@ -6,12 +9,15 @@
 // filtered streams (fixed filters and per-row heuristics, plus a brute-force
 // stream whose rows are chosen by actually deflating each trial row after
 // the data written before it), screen every stream with zlib at level 6,
-// rematch the single best stream at zlib level 9, and squeeze the best
-// stream with the optimal-parsing deflate in squeeze.ts — plus, when a
-// runner-up stream screened within 1% of the best and small, that one too,
-// because the level-6 ranking does not always predict the squeezed ranking.
-// The smallest complete PNG wins; the level-6 streams themselves stay in
-// the field, so the result is never worse than the screening recipe alone.
+// rematch the single best stream at zlib level 9 when its screen is small
+// (v4 measurement: on large streams the rematch's finishes never beat the
+// squeeze, and its time is worth more spent inside the squeeze), and
+// squeeze the best stream with the optimal-parsing deflate in squeeze.ts —
+// plus, when a runner-up stream screened within 1% of the best and small,
+// that one too, because the level-6 ranking does not always predict the
+// squeezed ranking. The smallest complete PNG wins; the level-6 streams
+// themselves stay in the field, so the result is never worse than the
+// screening recipe alone.
 //
 // Deterministic: every choice is a function of the input bytes (sizes,
 // counts, fixed iteration schedules by stream length), never of the clock,
@@ -368,7 +374,8 @@ function compressImage(rgba: Uint8Array, width: number, height: number): Uint8Ar
   }
   // The channel form: all four fixed filters that can win and the heuristics.
   if (channel !== null) {
-    for (const mode of [10, 11, 12, 14, 0, 1, 2, 3]) {
+    const modes = [10, 11, 12, 14, 0, 1, 2, 3];
+    for (const mode of modes) {
       screen(channel, filtered(channel.samples, width, height, channel.bpp, mode));
     }
   }
@@ -378,35 +385,32 @@ function compressImage(rgba: Uint8Array, width: number, height: number): Uint8Ar
   if (lead !== null) {
     screen(lead.form, bruteFiltered(lead.form.samples, width, height, lead.form.bpp));
   }
-  // Level-9 rematch of the best screened stream overall (the screening
-  // recipe's own finish, kept as a floor under the squeeze). Rematching
-  // the second and third streams too was measured in v3: their finishes
-  // essentially never beat the squeeze, and the time is worth more spent
-  // on squeeze iterations.
   const all: Stream[] = [];
   for (const list of byForm.values()) all.push(...list);
   all.sort((a, b) => a.screen - b.screen);
-  for (const s of all.slice(0, 1)) {
-    finish(s.form, deflateSync(s.raw, { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY }));
+  if (all.length > 0 && all[0].screen <= 65536) {
+    finish(all[0].form, deflateSync(all[0].raw, { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY }));
   }
-  // The squeeze on the best screened stream overall, with the iteration
-  // count capped by the stream's size to budget the wall; v3 raises the
-  // caps v2 shipped (6/4/3 -> 10/7/5) on the time the rematch cut freed.
-  // A runner-up stream that screened within 1% of the best and is small
-  // (screen <= 40 KB) is squeezed as well: on the practice set its
-  // squeezed form beat the best stream's outright on one instance
-  // (+15k points), because the level-6 screen misranks close streams.
+  // The squeeze on the best screened stream overall; iteration caps are
+  // 9/6/4 by stream size, and on streams of 1.5 MB or more the squeeze
+  // also refines per block (re-parsing each block's data range under that
+  // block's own statistics — see squeeze.ts), which is where the large
+  // photographic streams gain most. A runner-up stream that screened
+  // within 1% of the best and is small (screen <= 40 KB) is squeezed as
+  // well: on the practice set its squeezed form beat the best stream's
+  // outright on one instance (+15k points), because the level-6 screen
+  // misranks close streams.
   let bestStream: Stream | null = null;
   for (const list of byForm.values()) for (const s of list) if (bestStream === null || s.screen < bestStream.screen) bestStream = s;
   if (bestStream !== null) {
     const n = bestStream.raw.length;
-    const cap = n <= 1000000 ? 10 : n <= 2500000 ? 7 : 5;
-    finish(bestStream.form, squeezeDeflate(bestStream.raw, cap));
+    const cap = n <= 1000000 ? 9 : n <= 2500000 ? 6 : 4;
+    finish(bestStream.form, squeezeDeflate(bestStream.raw, cap, n >= 1500000));
     const second = all.find((s) => s !== bestStream);
     if (second && second.screen <= bestStream.screen * 1.01 && second.screen <= 40000) {
       const n2 = second.raw.length;
       const cap2 = n2 <= 1000000 ? 4 : n2 <= 2500000 ? 4 : 3;
-      finish(second.form, squeezeDeflate(second.raw, cap2));
+      finish(second.form, squeezeDeflate(second.raw, cap2, n2 >= 1500000));
     }
   }
   const w = winner!;
