@@ -413,12 +413,12 @@ function compressImage(rgba: Uint8Array, width: number, height: number): Uint8Ar
   for (const list of byForm.values()) for (const s of list) if (bestStream === null || s.screen < bestStream.screen) bestStream = s;
   if (bestStream !== null) {
     const n = bestStream.raw.length;
-    const cap = n <= 1000000 ? 5 : n <= 2500000 ? 4 : 3;
+    const cap = n <= 1000000 ? 6 : n <= 2500000 ? 6 : 5;
     finish(bestStream.form, squeezeDeflate(bestStream.raw, cap, n >= 1500000 && n < 3200000));
     const second = all.find((s) => s !== bestStream);
     if (second && second.screen <= bestStream.screen * 1.01 && second.screen <= 40000) {
       const n2 = second.raw.length;
-      const cap2 = n2 <= 1000000 ? 4 : n2 <= 2500000 ? 4 : 3;
+      const cap2 = n2 <= 1000000 ? 5 : n2 <= 2500000 ? 5 : 4;
       finish(second.form, squeezeDeflate(second.raw, cap2, n2 >= 1500000));
     }
   }

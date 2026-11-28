@@ -82,6 +82,7 @@ interface Matches {
 }
 function findMatches(data: Uint8Array): Matches {
   const n = data.length;
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
   const len = new Uint16Array(n);
   const dist = new Uint16Array(n);
   const len2 = new Uint16Array(n);
@@ -110,10 +111,16 @@ function findMatches(data: Uint8Array): Matches {
         // comparison may run past i into the match's own territory.
         // Four bytes at a time; the lowest differing byte of a word
         // (little-endian assembly) ends the match.
-        while (l + 4 <= limit) {
-          const a = p + l, b = i + l;
-          const x = ((data[a] | (data[a + 1] << 8) | (data[a + 2] << 16) | (data[a + 3] << 24)) ^
-                     (data[b] | (data[b + 1] << 8) | (data[b + 2] << 16) | (data[b + 3] << 24))) >>> 0;
+        while (l + 8 <= limit) {
+          const x1 = (dv.getUint32(p + l, true) ^ dv.getUint32(i + l, true)) >>> 0;
+          if (x1 !== 0) { l += (31 - Math.clz32(x1 & -x1)) >> 3; l = -l - 1; break; }
+          const x2 = (dv.getUint32(p + l + 4, true) ^ dv.getUint32(i + l + 4, true)) >>> 0;
+          if (x2 !== 0) { l += 4 + ((31 - Math.clz32(x2 & -x2)) >> 3); l = -l - 1; break; }
+          l += 8;
+        }
+        if (l < 0) l = -l - 1;
+        else while (l + 4 <= limit) {
+          const x = (dv.getUint32(p + l, true) ^ dv.getUint32(i + l, true)) >>> 0;
           if (x !== 0) { l += (31 - Math.clz32(x & -x)) >> 3; break; }
           l += 4;
         }
@@ -506,7 +513,7 @@ function chooseBounds(seq: LzSeq): number[] {
     if (p === undefined) { p = planBlock(seq, from, to); planCache.set(key, p); }
     return p;
   };
-  const maxBlocks = 6;
+  const maxBlocks = 7;
   while (bounds.length - 1 < maxBlocks) {
     let bestGain = 0, bestAt = -1, bestBlock = -1;
     for (let b = 0; b + 1 < bounds.length; b++) {
